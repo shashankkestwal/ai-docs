@@ -14,6 +14,7 @@
 3. [Problem Statement](#problem-statement)
 4. [Target Architecture](#target-architecture)
 5. [Migration Strategy](#migration-strategy)
+   - [Hybrid Architecture: Prow + Tekton](#hybrid-architecture-prow--tekton)
 6. [Dynamic Scaling Solution](#dynamic-scaling-solution)
 7. [Resource Requirements](#resource-requirements)
 8. [Cost Analysis](#cost-analysis)
@@ -213,6 +214,84 @@ Observability improves through Grafana dashboards that can be customized for any
 ---
 
 ## Migration Strategy
+
+### Hybrid Architecture: Prow + Tekton
+
+**The Best of Both Worlds:** Rather than completely replacing OpenShift CI, a hybrid approach leverages the strengths of both platforms. This strategy is commonly used in large engineering organizations and provides the optimal balance of features, control, and maintenance burden.
+
+**What Stays in Prow (OpenShift CI):**
+
+Prow excels at PR workflow automation and should remain responsible for lightweight checks and GitHub integration features. Keep these capabilities in Prow:
+
+**PR Approval Flow:** The LGTM (Looks Good To Me) mechanism where approved reviewers can comment `/lgtm` to approve changes. This integrates with GitHub's protected branch rules and ensures code quality gates.
+
+**Test Commenting Commands:** The ability for developers to comment `/test <job-name>` on pull requests to trigger specific tests or `/retest` to rerun failed tests. This provides intuitive control without needing direct access to CI infrastructure.
+
+**Automated Merging:** Tide bot that automatically merges PRs when they meet all criteria (approvals, passing tests, up-to-date with base branch). This reduces manual overhead and ensures consistent merge practices.
+
+**Lightweight Verification Jobs:** Quick validation tests that run in under five minutes such as linting checks on shell scripts and YAML files, basic unit tests for Python helper scripts, configuration validation, and markdown documentation formatting checks.
+
+**Status Reporting:** Prow's excellent integration with GitHub check runs and status contexts. This provides clear visual feedback on PR pages about which tests passed or failed.
+
+**Historical Context on Old PRs:** The ability to comment `/test <job-name>` on very old pull requests to rerun tests with current code. This is valuable when backporting fixes or investigating historical behavior.
+
+**What Moves to Tekton:**
+
+Tekton handles resource-intensive, long-running performance tests where you need full control and detailed observability.
+
+**Full Performance Test Scenarios:** Complete end-to-end tests that deploy RHDH, populate databases, run load tests, and collect metrics. These tests typically run for fifteen minutes to two hours and consume significant resources (tens of vCPUs, hundreds of GB RAM).
+
+**Continuous Performance Testing (CPT):** Scheduled nightly or weekly test runs that track performance trends over time. These don't need PR integration; they just need reliable scheduling and data collection.
+
+**Scalability Testing:** Tests that vary configurations like number of users, database size, RHDH replicas to understand scaling characteristics. These tests often run in matrices or sequences, consuming hours of compute time.
+
+**Resource-Intensive Scenarios:** Any test requiring dedicated infrastructure like specialized node types (high-memory, GPU), long-running soak tests (twelve to twenty-four hours), or concurrent test execution requiring node auto-scaling.
+
+**Custom Test Workflows:** Experimental scenarios or ad-hoc investigations that don't fit Prow's structured job definitions. Tekton's flexibility allows for quick prototyping and iteration.
+
+**Integration Points Between Systems:**
+
+The two systems can work together seamlessly through several integration mechanisms.
+
+**Prow Triggers Tekton:** A lightweight Prow job can trigger a Tekton PipelineRun for heavy testing. The Prow job definition includes a simple container that uses the `tkn` CLI or Kubernetes API to create a PipelineRun with appropriate parameters like git SHA, PR number, and test scenario name. Prow waits for the PipelineRun to complete and reports status back to GitHub.
+
+This approach keeps Prow's excellent PR integration while offloading actual test execution to Tekton where you have better observability and control.
+
+**GitHub Status Checks from Both:** Both Prow and Tekton can report status to GitHub independently. Prow reports status for quick checks like linting. Tekton (via a status updater sidecar in the pipeline) reports status for performance tests. GitHub's protected branch rules can require both to pass before allowing merge.
+
+**Shared Secrets and Configuration:** Both systems can access the same Kubernetes Secrets for credentials (Keycloak passwords, GitHub tokens, storage credentials). This avoids duplicating sensitive data and ensures consistency.
+
+**Unified Results in Grafana:** Performance data from both Prow-triggered runs and Tekton-triggered runs flows into the same TimescaleDB instance. Grafana dashboards show all results regardless of which system executed the test. This maintains consistent historical tracking during the migration period.
+
+**Example Workflow:**
+
+Here's how a typical pull request flows through the hybrid system:
+
+A developer opens a pull request to add a new RHDH feature. Prow's GitHub integration immediately detects the PR via webhook. Prow triggers lightweight verification jobs that run shellcheck on shell scripts, validate YAML syntax, and check that documentation builds correctly. These complete in two to three minutes.
+
+If those pass, the developer or reviewer comments `/test performance-mvp` to trigger the basic performance test. This Prow job definition is a simple wrapper that creates a Tekton PipelineRun with the PR's commit SHA. The Prow job shows as "pending" on GitHub while Tekton executes the actual test.
+
+Tekton's EventListener could also be configured to watch the same PR. When Prow's lightweight checks pass, Tekton automatically triggers the full performance test without needing a comment command. The choice depends on whether you want manual or automatic performance testing on PRs.
+
+As the Tekton pipeline runs, it deploys RHDH, executes load tests, collects metrics, and uploads to TimescaleDB. A status-update task in the pipeline reports progress back to GitHub using the commit status API. The PR shows real-time status like "Performance Test: Deploy RHDH (3/8 tasks complete)".
+
+When tests complete, the GitHub check shows either success or failure with a link to the full Tekton dashboard and Grafana metrics. Reviewers can click through to see detailed performance data before approving the PR.
+
+Meanwhile, nightly CPT runs execute purely through Tekton CronJobs with no Prow involvement. These track performance trends over time and alert on regressions through Grafana alerts to Slack.
+
+**Benefits of Hybrid Approach:**
+
+**Reduced Migration Risk:** You don't need to replace all Prow functionality at once. Migrate performance tests incrementally while keeping reliable PR automation in Prow. If issues arise with Tekton, Prow workflows continue unaffected.
+
+**Leverage Existing Strengths:** Prow's PR automation is mature and well-integrated with GitHub. Rather than reimplementing these features in Tekton (which would be significant work), you reuse what already works well.
+
+**Clearer Separation of Concerns:** Prow handles "is this code acceptable?" questions (linting, basic validation, approval flow). Tekton handles "how does this code perform?" questions (throughput, latency, resource usage). Each system focuses on its strengths.
+
+**Lower Operational Burden:** You only manage Tekton infrastructure for performance testing, not for all CI/CD workloads. The OpenShift CI team continues to manage Prow infrastructure for lightweight jobs. This reduces the operational burden on your team.
+
+**Gradual Skill Development:** Team members can learn Tekton while still relying on familiar Prow workflows. As expertise grows, you can migrate more sophisticated scenarios to Tekton.
+
+**Cost Optimization Where It Matters:** Performance tests are where costs run high (large clusters, long durations). By moving these to Tekton with auto-scaling, you optimize costs on the most expensive workloads while keeping lightweight Prow jobs in the shared infrastructure where they're already cost-efficient.
 
 ### Guiding Principles
 
